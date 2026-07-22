@@ -1,0 +1,100 @@
+#!/usr/bin/env gosh
+
+(use rfc.json)
+(use gauche.process)
+(use file.util)
+(use srfi-19)
+(use srfi-13)
+(use control.pmap)
+
+;;; ---------------- Configuration ----------------
+(define *state-root* (if-let1 xdg-state-path (sys-getenv "XDG_STATE_HOME")
+                       (build-path xdg-state-path "todoman-reminder")
+                       (build-path (sys-getenv "HOME")
+                                   ".local/state/todoman-reminder")))
+(define *snoozed-file* (build-path *state-root* "snoozed.sexp"))
+(define *snoozes* '())
+
+;; ---------------- Event ----------------
+(define (event-id event)
+  (assoc-ref event "id"))
+
+(define (event-list-name event)
+  (assoc-ref event "list"))
+
+(define (event-summary event)
+  (assoc-ref event "summary"))
+
+(define (event-due event)
+  (assoc-ref event "due"))
+
+(define (event-completed? event)
+  (symbol=? 'true (assoc-ref event "completed")))
+
+;;; ---------------- Snooze/dismiss ----------------
+(define (save-snoozes)
+  (with-output-to-file *snoozed-file*
+    (cut write *snoozes*)))
+
+(define (load-snoozes)
+  (when (file-exists? *snoozed-file*)
+    (set! *snoozes* (with-input-from-file *snoozed-file* read))))
+
+(define (add-snooze event timeout-min)
+  (let* ((snooze-timeout-time (+ (sys-time)
+                                 (* timeout-min 60)))
+         (item (cons (event-id event)
+                     snooze-timeout-time)))
+    (set! *snoozes* (cons item *snoozes*))
+    (save-snoozes)))
+
+(define (event-snoozed? event)
+  (and-let* ((snooze-timeout-time (assoc-ref *snoozes* (event-id event))))
+    (< (sys-time) snooze-timeout-time)))
+
+
+;; ------------------
+
+(define (get-events)
+  (let* ((json (process-output->string
+                '(todo --porcelain list --startable --due 1)))
+         (events (vector->list (parse-json-string json))))
+    (remove (lambda (event)
+              (or (event-completed? event)
+                  (< (event-due event)
+                     (- (sys-time) (* 24 60 60)))))
+            events)))
+
+(define (get-active-events)
+  (remove event-snoozed? (get-events)))
+
+
+;;; ---------------- Notify ----------------
+
+(define (notify id summary)
+  (let1 action (process-output->string
+                `(dunstify --app-name "todoman-reminder"
+                           --icon "x-office-calendar"
+                           --stack-tag ,(format #f "todoman:~A" id)
+                           --action "snooze1,💤 Snooze 1H"
+                           --action "snooze3,💤 Snooze 3H"
+                           --action "snooze6,💤 Snooze 6H"
+                           --action "dismiss,✅ Dismiss"
+                           ,summary))
+    (unless (string->number action)
+      (string->symbol action))))
+
+
+;; ---------------- MAIN ----------------
+(define (main args)
+  (make-directory* *state-root*)
+  (load-snoozes)
+  (map (lambda (event)
+         (let1 action (notify (event-id event)
+                              (event-summary event))
+           (case action
+             ((snooze1) (add-snooze event 60))
+             ((snooze3) (add-snooze event 180))
+             ((snooze6) (add-snooze event 360))
+             ((dismiss) (add-snooze event (* 60 24))))))
+       (get-active-events)))
